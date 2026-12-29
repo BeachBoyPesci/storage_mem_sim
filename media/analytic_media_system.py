@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from ..memory_request import MemoryRequest
 
 from .base_media import BaseMediaSystem
+from .bandwidth import EqualShareBandwidth
 from .media_config import MediaConfig
 from .media_metrics import MediaMetrics
 from ..memory_type import MemoryRequestType
@@ -101,3 +102,12 @@ class AnalyticMediaSystem(BaseMediaSystem):
             total_time * 1e6, num_read, num_write,
             total_bytes)
         return metrics
+
+    def create_bandwidth_resource(self) -> EqualShareBandwidth:
+        """返回以本后端带宽工作的均分资源，供事件路径使用。
+
+        调用链：MemoryEngine 构造 → 本方法 → EqualShareBandwidth。
+        Returns:
+            带宽为 _bandwidth_bytes_per_sec 的均分资源。
+        """
+        return EqualShareBandwidth(self._bandwidth_bytes_per_sec)

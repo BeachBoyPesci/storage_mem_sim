@@ -61,3 +61,14 @@ class BaseMediaSystem(ABC):
         """重置累计系统指标。"""
         from .media_metrics import MediaSystemMetrics
         self.system_metrics = MediaSystemMetrics()
+
+    def create_bandwidth_resource(self):
+        """创建本后端用于事件路径的带宽资源。
+
+        默认返回 None，表示该后端不支持事件路径；事件接口被调用时
+        MemoryEngine 会报错。支持均分竞争的后端返回自己的资源对象。
+
+        Returns:
+            带宽资源对象；不支持时为 None。
+        """
+        return None

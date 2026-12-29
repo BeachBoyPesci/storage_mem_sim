@@ -8,7 +8,7 @@ MemEngine 是一个面向 LLM 推理服务场景的内存/存储介质仿真框�
 
 | 后端 | 用途 | 当前状态 |
 | --- | --- | --- |
-| `ANALYTIC` | 快速 roofline 估算，`time = bytes / bandwidth` | 可直接使用 |
+| `ANALYTIC` | 快速 roofline 估算，`time = bytes / bandwidth`；唯一支持事件接口（在途传输均分带宽）的后端 | 可直接使用 |
 | `RAMULATOR` | 通过 Ramulator2 Python bindings 进行 DRAM 周期级仿真 | 安装/构建 Ramulator2 后可用 |
 | `MQSIM` | SSD/NVMe 仿真，通过 pymqsim Python 库对接 MQSim C++ 仿真器 | trace 生成、CWDP 地址分配、XML 输出解析已完成 |
 
@@ -57,3 +57,35 @@ python -m storage_mem_sim.run -c storage_mem_sim/configs/mqsim.json --num-reques
 # 9. 多实例 Analytic 池（4 GiB 流量顺序打包，跨窗口分发到全部 4 个实例）
 python -m storage_mem_sim.run -c storage_mem_sim/configs/analytic_pool.json --num-requests 32768 --size 131072
 ```
+
+## 事件接口：在途传输均分带宽
+
+同步的 `issue_request` 按独占设备计时，每次调用立即返回。需要让多条在途传输竞争同一实例的带宽时，使用 `MemoryPool` 的事件接口，只有 `ANALYTIC` 后端支持。
+
+```python
+from storage_mem_sim.media import MediaConfig, MediaSystemBackend
+from storage_mem_sim.memory_pool import MemoryPool, MemoryPoolConfig
+from storage_mem_sim.memory_type import MemoryRequestType
+
+# 容量 4 GiB，带宽 100 GiB/s：1 GiB 独占带宽时需要 0.01 秒
+pool = MemoryPool(MemoryPoolConfig(media_config=MediaConfig(
+    media_type=MediaSystemBackend.ANALYTIC, capacity=4, bandwidth=100)))
+
+# 第一条传输在 0 秒提交
+pool.submit([0], [1024 ** 3], [MemoryRequestType.KREAD], now=0.0, transfer_id="a")
+
+# 第二条传输在 0.005 秒提交，此后两条各得一半带宽
+predictions = pool.submit([1024 ** 3], [1024 ** 3], [MemoryRequestType.KREAD],
+                          now=0.005, transfer_id="b")
+for item in predictions:
+    print(item.transfer_id, item.finish_time)    # a 0.015  b 0.02
+
+# 交付完之后取走结果：完成时刻、独占时长、竞争时延和各实例部分的进度表
+result = pool.finish("a", now=0.015)
+print(result.finish_time, result.standalone_time, result.contention_delay)    # 约 0.015 0.01 0.005
+```
+
+- `submit` 返回池上全部在途传输的预测完成时刻。新提交会让同一实例上其他在途传输的预测变晚，每次提交后按新的快照安排完成事件。
+- 一条传输在介质上交付完，它的份额立即释放，与何时调用 `finish` 无关。
+- `progress(transfer_id)` 返回各实例部分的进度表：已经过去的分段取实际记录，之后的分段预测到完成。
+- 有未交付完的事件传输时调用 `issue_request` 抛 `RuntimeError`；事件路径不修改同步路径的累计指标。

@@ -43,7 +43,8 @@ service/model
 KV-cache workload (optional)
   token selector -> page layout -> request generator
         |
-        | get_tensor_addr / issue_request
+        | get_tensor_addr / issue_request（同步）
+        | submit / finish / progress（事件，仅 Analytic）
         v
 MemoryPool (global address space, routing, placement)
         |
@@ -79,19 +80,29 @@ MediaSystemFactory -> BaseMediaSystem
 
 地址分配也是模型状态：`get_tensor_addr()` 按 backend granularity 向上对齐，单调推进 `global_addr`，并以 `capacity_bytes` 检查溢出；只有显式调用 `reset_addr()` 才归零。Engine 初始化后 granularity 对 Analytic/MQSim 通常为 64 B，对 Ramulator 为器件推导出的 `_tx_bytes`。
 
+一次事件路径调用 `MemoryPool.submit(addr, size, req_type, *, now, transfer_id)` 的准确流程（只有 Analytic 后端提供）：
+
+1. 校验与 `issue_request` 相同；`transfer_id` 已登记、或 `now` 早于池最近一次事件调用时抛 `ValueError`。全部校验通过后才改变状态，被拒绝的提交不登记传输，也不推进时钟。
+2. 把全部实例的时钟推进到 `now`（秒）。推进时在每个转折点停下：同一实例上剩余字节最少的在途传输交付完，它的份额立即释放，其余传输重新均分。转折点不晚于 `now` 的传输才交付完，所以同一时刻陆续提交的传输全部登记之后才开始交付。各实例的时钟取最大值后同步，池的时钟只增不减。
+3. 按地址窗口把字节分给各实例，在每个实例的 `EqualShareBandwidth` 上登记这条传输，到达时刻取推进后的池时钟，全部在途传输重新均分该实例的带宽。
+4. 返回池上全部在途传输的 `TransferPrediction`，按到达顺序排列。预测完成时刻按“这些传输完成之前没有新提交”计算，包含同一实例上其他在途传输的完成顺序；一条传输在各实例上的部分按实例序号排列，与请求在列表里的先后无关，每个部分带有预测完成时刻。
+5. 调用方按预测完成时刻安排事件，在事件时刻调用 `finish(transfer_id, now=...)`：把时钟推进到 `now`，取走 `TransferResult` 并删除记录。还有字节没有交付时抛 `ValueError`；`now` 晚于介质完成时刻是正常的调用，比它早、相差不超过 `now` 的 1e-12 时按浮点舍入处理，时钟推进到完成时刻。`progress(transfer_id)` 在传输在途或已交付完尚未取走时返回各实例部分的进度表：已经过去的分段取实际记录，之后的分段预测到完成。
+
 ## 模块职责
 
 | 模块 | 责任与关键约束 |
 | --- | --- |
-| `memory_engine.py` | `MemoryEngineConfig`（容量派生：单实例口径，`capacity` 单位为字节，`media_config` 应在构造时提供）与 `MemoryEngine`（单一物理介质实例：local 地址分配、参数校验、backend 调用、同步累计指标）。不要在此解析 YAML/XML 或实现多实例路由。 |
+| `memory_engine.py` | `MemoryEngineConfig`（容量派生：单实例口径，`capacity` 单位为字节，`media_config` 应在构造时提供）与 `MemoryEngine`（单一物理介质实例：local 地址分配、参数校验、backend 调用、同步累计指标）。不要在此解析 YAML/XML 或实现多实例路由。事件路径按落在本实例上的字节数工作，委托给 backend 提供的带宽资源；backend 没有提供时报 `RuntimeError`。 |
+| `transfer_metrics.py` | 事件路径的数据类：`TransferPrediction`、`TransferPartPrediction`、`ProgressSegment`、`TransferPart`、`TransferResult`，在 `memory_pool/__init__.py` 导出。文件放在仓库根目录：`media/bandwidth.py` 和 `memory_engine.py` 都要构造这些类，而它们位于 `memory_pool` 的导入链上。 |
 | `memory_type.py` | `MemoryType` 和 `MemoryRequestType`；介质读写编码固定为 read=0、write=1。注意 MQSim trace 自身使用 read=1、write=0，由 trace 层转换。 |
 | `memory_request.py` | 一个逻辑访问的轻量容器：记录 addr/size/type，并按 engine granularity 估算 `media_req_num`（实际介质请求数以 backend 返回值为准）；可保存拆分后的 `MediaRequest`。 |
 | `memory_metrics.py` | Engine 单次/累计指标。同步累计带宽为”模拟实例传输字节数 / 累计时间”；IOPS 只透传并按时间聚合 MQSim 的端到端 device IOPS。 |
-| `memory_pool/` | 多实例管理系统：`MemoryPoolConfig` 为统一配置入口（instance_count、memory_type；media_config 的 capacity 按总容量由 pool 整 GiB 整除、余数归最后实例，bandwidth 按总量在初始化时均分），pool 内部派生各 engine 配置；global 地址窗口、顺序全局打包分配（allocation 可跨界延伸）、global↔local 地址转换、池级同步 `issue_request`（跨界请求按窗口边界切分后路由，各实例并行取 max 时间，`bandwidth = Σbytes / max_time` 精确重算）。 |
-| `media/base_media.py` | 后端抽象接口 `handler_mem_request(List[MemoryRequest]) -> MediaMetrics` 与后端累计指标。 |
+| `memory_pool/` | 多实例管理系统：`MemoryPoolConfig` 为统一配置入口（instance_count、memory_type；media_config 的 capacity 按总容量由 pool 整 GiB 整除、余数归最后实例，bandwidth 按总量在初始化时均分），pool 内部派生各 engine 配置；global 地址窗口、顺序全局打包分配（allocation 可跨界延伸）、global↔local 地址转换、池级同步 `issue_request`（跨界请求按窗口边界切分后路由，各实例并行取 max 时间，`bandwidth = Σbytes / max_time` 精确重算）；事件路径 `submit`、`finish`、`progress`（按窗口把一条传输分给各实例并保存归属，完成时刻取各实例部分的较大者）。 |
+| `media/base_media.py` | 后端抽象接口 `handler_mem_request(List[MemoryRequest]) -> MediaMetrics` 与后端累计指标；`create_bandwidth_resource()` 默认返回 `None`，表示该后端不支持事件路径。 |
 | `media/media_config.py` | 公共及 backend-specific 配置。保持公共字段的单位兼容性。 |
 | `media/media_system_factory.py` | 后端注册和惰性创建。新增后端应扩展 enum、实现类、注册逻辑和测试。 |
-| `media/analytic_media_system.py` | `sum(bytes) / bandwidth`（bandwidth 配置按 GiB/s 转 B/s）。 |
+| `media/analytic_media_system.py` | `sum(bytes) / bandwidth`（bandwidth 配置按 GiB/s 转 B/s）；`create_bandwidth_resource()` 返回以该带宽构造的 `EqualShareBandwidth`。 |
+| `media/bandwidth.py` | `EqualShareBandwidth`：单个 Analytic 介质实例上的均分状态。在途传输立即开始并平分该实例的带宽，一条传输交付完就释放份额，与调用方何时结清无关；时钟只由 `submit`、`finish` 和 `advance` 推进，只增不减。均分状态只保存在这里，engine 和 pool 通过 `create_bandwidth_resource()` 取得它，不判断后端类型。 |
 | `media/ramulator_media_system.py` | 读取 Ramulator YAML，推导 transaction bytes/频率，按覆盖的 transaction 边界拆请求，生成临时 LD/ST trace，组装并运行 Ramulator2。多 controller 周期取最大值。 |
 | `media/mqsim_media_system.py` | 协调 SSD XML 几何加载、trace 生成、workload XML 生成、native MQSim 执行与结果映射。 |
 | `media/mqsim_wrapper/pymqsim/trace.py` | byte address 到 LBA、相邻同类型请求合并、request-size 切片、CWDP 地址布局及理论上界公式。几何函数调用前必须加载 SSD XML。 |
@@ -218,6 +229,7 @@ KV workload 通过 Pool 的 global 地址空间分配并提交。程序化使用
 python -m pytest storage_mem_sim/tests
 python -m pytest storage_mem_sim/tests/workload/kv_cache_load
 python -m pytest storage_mem_sim/tests/test_memory_pool.py              # 池路由与聚合
+python -m pytest storage_mem_sim/tests/test_event_transfer.py          # 事件路径的均分带宽与进度表
 python -m storage_mem_sim.run -c storage_mem_sim/configs/analytic.json
 python -m storage_mem_sim.run -c storage_mem_sim/configs/analytic_pool.json     # 池同步路径
 ```
@@ -272,6 +284,15 @@ python -m pytest tests/workload/kv_cache_load -m mqsim_native
 - `MemoryEngineConfig` 的容量为**单实例口径**（`capacity`，字节）。`MemoryPoolConfig.media_config` 的 `capacity` 与 `bandwidth` 均为**总量**口径：capacity 由 pool 构建时按整 GiB 整除（余数归最后一个实例，第一个实例容量小于地址对齐粒度——即份额不足 1 GiB——时抛中文 `ValueError`）；bandwidth 在 config 初始化时 ÷instances 均分（只影响 Analytic；Ramulator/MQSim 的带宽由器件/仿真决定），N 实例各得 bandwidth/N 并行执行，聚合峰值 = 配置带宽。
 - 池级 `issue_request` 的 `time` 取各实例最大值，`bandwidth = Σbytes / max_time`（精确重算），`iops` = 各实例非 None 值的平均（IOPS 是单实例设备属性，不求和；全 None 则 None）。
 - 池成员 engine 不得单独调用 `reset_addr()` 或 `get_tensor_addr()`：池的全局水位是各 engine 水位之和，绕开 pool 会破坏打包不变量（静默地址复用或 invariant 报错）。池级重置统一用 `MemoryPool.reset_addr()`。
+- 事件接口只支持 Analytic 后端：Ramulator、MQSim 后端的池调用 `submit` 抛 `RuntimeError`。
+- 事件路径（`MemoryPool.submit`、`finish`、`progress`）不修改同步路径的累计指标（`engine_metrics`、`system_metrics`），两条路径分开记账；事件传输的时长取自 `TransferResult`。
+- 实例上还有未交付完的事件传输时调用 `issue_request` 抛 `RuntimeError`：同步路径按独占设备计时，不能与均分中的传输共用同一个实例。已经交付完、尚未结清的传输不占份额，不影响同步路径。
+- 事件路径没有取消接口。调用方不再结清的传输在交付完之后释放份额，它的结果记录留在池里直到进程结束；出错收尾和重置时怎样清掉在途传输另行设计。
+- 用紧凑请求列（`RequestColumns`）提交的传输只按窗口汇总字节，没有逐片段的字节映射，调用 `progress` 抛 `ValueError`；需要进度表时把地址和大小展开成列表。
+- 事件路径的预测完成时刻只包含调用时刻之前的提交，新提交只会让它变晚。调用方每次 `submit` 之后要用返回的快照重新安排完成事件。
+- 一个实例上的部分交付完就释放份额，只影响同一实例上的其他传输；跨实例的传输在其他实例上的部分不受影响。
+- 浮点舍入的余量只在结清时使用：`finish` 的调用时刻比这条传输的完成时刻早、相差不超过调用时刻的 1e-12 时，时钟推进到完成时刻再取走结果；相差更多时抛 `ValueError`。时钟推进和 `submit` 不使用余量，不会提前完成任何传输，同一时刻陆续提交的小传输同样平分带宽。
+- 时钟的浮点分辨率表示不了某个转折点之前的时长时报 `RuntimeError`：时钟在 1e6 秒以上、传输只有几十字节时才会出现，KV 传输到不了这个范围。
 
 ## 相关文档
 

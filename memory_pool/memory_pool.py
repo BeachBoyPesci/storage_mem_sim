@@ -4,18 +4,30 @@ import bisect
 import dataclasses
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING
 
 from ..memory_engine import MemoryEngineConfig
 from ..memory_metrics import MemoryMetrics
 from ..memory_type import MemoryRequestType, MemoryType
 from ..request_columns import compact_columns
 from ..media.analytic_media_system import AnalyticMediaSystem
+from ..transfer_metrics import (
+    TransferPart, TransferPartPrediction, TransferPrediction, TransferResult,
+)
 
 if TYPE_CHECKING:
     from ..memory_engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
+
+
+class _Registered(NamedTuple):
+    """池里登记的一条事件传输；字节数和独占时长在提交时算定，之后不变。"""
+
+    arrival_time: float
+    parts: List[Tuple["MemoryEngine", int, Optional[tuple]]]
+    size_bytes: int
+    standalone_time: float
 
 
 @dataclass
@@ -80,6 +92,12 @@ class MemoryPool:
 
     池按并行语义聚合各 engine 的结果：池级 ``time`` 取各实例时间的
     最大值，池级 ``bandwidth`` 为总字节数除以该最大时间。
+
+    事件路径（``submit``、``finish``、``progress``）把一条传输按窗口拆给各实例，
+    在途传输在每个实例上平分该实例的带宽。每个实例上的部分交付完就释放份额，
+    与调用方何时调用 ``finish`` 无关；一条传输的完成时刻取各部分的较大者。
+    池只有一个事件时钟，每次调用先把全部实例推进到该时刻。
+    事件路径不修改同步路径的累计指标。
     """
 
     def __init__(self, config: MemoryPoolConfig):
@@ -143,6 +161,8 @@ class MemoryPool:
 
         self._bases = [e.global_base for e in self._engines]
         self._total_capacity = base
+        # 已登记、尚未被 finish 取走的传输；键的插入顺序即到达顺序。
+        self._transfers: Dict[str, _Registered] = {}
 
     # ------------------------------------------------------------------
     # 访问器
@@ -275,7 +295,15 @@ class MemoryPool:
         （精确重算）；IOPS 是单实例设备属性，不求和——``iops`` 为各
         实例非 None 值的平均值（全 None 时为 None，read/write 通道
         同理）。
+
+        Raises:
+            ValueError: 三个列表长度不一致，或地址、大小超出池的范围。
+            RuntimeError: 池里还有事件路径上未交付完的传输。同步路径按各实例独占
+                设备计时，与均分中的传输不能共用同一个池。
         """
+        if any(engine.has_active_transfers for engine in self._engines):
+            raise RuntimeError(
+                "issue_request cannot run while event transfers are in flight")
         n = len(addr)
         if len(size) != n or len(req_type) != n:
             raise ValueError("addr, size, req_type must have the same length")
@@ -355,3 +383,226 @@ class MemoryPool:
             iops_read=_mean(iops_read_values),
             iops_write=_mean(iops_write_values),
         )
+
+    # ------------------------------------------------------------------
+    # 事件路径（均分带宽）
+    # ------------------------------------------------------------------
+
+    def submit(
+        self,
+        addr: List[int],
+        size: List[int],
+        req_type: List[MemoryRequestType],
+        *,
+        now: float,
+        transfer_id: str,
+    ) -> List[TransferPrediction]:
+        """在事件路径上提交一条传输，全部在途传输立即平分各实例的带宽。
+
+        调用链：上层仿真器 → 本方法 → MemoryEngine.submit_transfer。
+        三个列表必须等长并使用**全局**地址，校验规则与 ``issue_request`` 相同。
+        地址跨过实例窗口的传输在每个窗口上各占一份份额，完成时刻取各部分的较大者。
+        介质交付完之后，这条传输的份额立即释放，与调用方何时调用 ``finish`` 无关。
+
+        Args:
+            addr: 各请求的全局起始地址，单位 bytes。
+            size: 各请求的字节数。
+            req_type: 各请求的读写类型。
+            now: 提交时刻，单位秒，不能早于池最近一次事件调用的时刻。池的时钟已经
+                越过它时，到达时刻取池的时钟。
+            transfer_id: 传输的标识，已登记的标识不能重复使用。
+        Returns:
+            池上全部在途传输的预测，按到达顺序排列；一条传输在各实例上的部分按
+            实例序号排列。
+        Raises:
+            ValueError: 列表长度不一致、地址或大小非法、传输没有字节、标识已登记，
+                或 now 早于最近一次事件调用。
+            RuntimeError: 后端不支持事件路径，或时钟的浮点分辨率表示不了某个转折点
+                之前的时长。
+        """
+        if len(size) != len(addr) or len(req_type) != len(addr):
+            raise ValueError("addr, size, req_type must have the same length")
+        if transfer_id in self._transfers:
+            raise ValueError(f"transfer_id {transfer_id!r} is already registered")
+        for engine in self._engines:
+            if not engine.supports_event_transfers:
+                raise RuntimeError(
+                    "the event interface requires the Analytic backend, got "
+                    f"{engine.media_system.config.media_type}")
+        parts = self._transfer_parts(addr, size, req_type)
+        if not parts:
+            raise ValueError(f"transfer {transfer_id!r} carries no bytes")
+        clock = self._advance_clock(now)
+        for engine, part_bytes, _ in parts:
+            engine.submit_transfer(transfer_id, part_bytes, clock)
+        self._transfers[transfer_id] = _Registered(
+            clock, parts, sum(part_bytes for _, part_bytes, _ in parts),
+            self._standalone_time(parts))
+        return self._predictions()
+
+    def finish(self, transfer_id: str, *, now: float) -> TransferResult:
+        """取走一条传输的结果。
+
+        调用链：上层仿真器的就绪事件 → 本方法 → MemoryEngine.finish_transfer。
+        now 晚于介质的完成时刻是正常的调用：请求的就绪时刻可以晚于介质完成时刻。
+        TODO: 没有取消接口。出错收尾和重置时怎样清掉在途传输另行设计；
+        调用方不再结清的传输在交付完之后释放份额，它的结果记录留在池里。
+
+        Args:
+            transfer_id: 传输的标识。
+            now: 调用时刻，单位秒。
+        Returns:
+            这条传输的最终时长和各实例上部分的完整进度表，部分按实例序号排列。
+        Raises:
+            KeyError: 标识没有登记，或者它的结果已经被取走。
+            ValueError: 还有实例上的部分没有交付完，或 now 早于最近一次事件调用。
+                now 比介质完成时刻早、相差不超过 now 的 1e-12 时，时钟推进到完成时刻。
+            RuntimeError: 时钟的浮点分辨率表示不了某个转折点之前的时长。
+        """
+        if transfer_id not in self._transfers:
+            raise KeyError(f"transfer_id {transfer_id!r} is not registered")
+        registered = self._transfers[transfer_id]
+        self._advance_clock(now)
+        for engine, _, _ in registered.parts:
+            engine.check_transfer_completion(transfer_id, now)
+        transfer_parts = []
+        for engine, part_bytes, fragments in registered.parts:
+            _, _, _, segments = engine.finish_transfer(transfer_id, now)
+            transfer_parts.append(TransferPart(
+                engine.instance_id, part_bytes, fragments or (), segments))
+        del self._transfers[transfer_id]
+        finish_time = max(part.segments[-1].end_time for part in transfer_parts)
+        arrival_time = registered.arrival_time
+        standalone_time = registered.standalone_time
+        return TransferResult(
+            transfer_id=transfer_id,
+            arrival_time=arrival_time,
+            finish_time=finish_time,
+            size_bytes=registered.size_bytes,
+            standalone_time=standalone_time,
+            contention_delay=finish_time - arrival_time - standalone_time,
+            parts=tuple(transfer_parts),
+        )
+
+    def progress(self, transfer_id: str) -> Tuple[TransferPart, ...]:
+        """返回一条传输在各实例上的进度表。
+
+        调用链：上层仿真器 → 本方法 → MemoryEngine.transfer_progress。
+        每个实例上的部分各有一份进度表：已经过去的分段取实际记录，之后的分段
+        按“这部分完成之前同一实例上没有新提交”预测到完成。
+        传输在途、或已交付完尚未取走时都可以调用。
+
+        Args:
+            transfer_id: 传输的标识。
+        Returns:
+            各实例上的部分，按实例序号排列。
+        Raises:
+            KeyError: 标识没有登记。
+            ValueError: 传输是用紧凑请求列提交的，没有逐片段的字节映射。
+        """
+        if transfer_id not in self._transfers:
+            raise KeyError(f"transfer_id {transfer_id!r} is not registered")
+        parts = self._transfers[transfer_id].parts
+        if parts[0][2] is None:
+            raise ValueError(
+                "progress needs expanded addresses; compact request columns "
+                "have no per-fragment byte mapping")
+        return tuple(
+            TransferPart(engine.instance_id, part_bytes, fragments,
+                         engine.transfer_progress(transfer_id))
+            for engine, part_bytes, fragments in parts)
+
+    def _transfer_parts(
+        self,
+        addr: List[int],
+        size: List[int],
+        req_type: List[MemoryRequestType],
+    ) -> List[Tuple["MemoryEngine", int, Optional[tuple]]]:
+        """校验一条传输的地址，按实例窗口汇总字节并记录片段；不改变任何状态。
+
+        Returns:
+            各实例上的 (engine, 字节数, 片段)，按实例序号排列，与请求在列表里的先后
+            无关。片段每项是（提交列表里的起点字节数，本部分里的起点字节数，字节数），
+            连续落在同一实例上的请求合并成一项；紧凑请求列只汇总字节，片段为 None。
+        """
+        columns = compact_columns(addr, size, req_type)
+        if columns is not None:
+            windows = [(engine.global_base, engine.global_base + engine.capacity_bytes)
+                       for engine in self._engines]
+            summaries = columns.summarize(windows, self._total_capacity)
+            return [(engine, summary[0], None)
+                    for engine, summary in zip(self._engines, summaries) if summary[0]]
+        # 实例序号 → [字节数, 片段列表]；片段用可变列表，便于把连续的请求合并进上一项。
+        split: Dict[int, list] = {}
+        offset = 0
+        for address, length in zip(addr, size):
+            # 一个请求跨过窗口边界时，后一个片段在提交列表里的起点要加上
+            # 这个请求已经落在前面实例上的字节。
+            consumed = 0
+            for engine, _, fragment in self._split_range(address, length):
+                entry = split.setdefault(engine.instance_id, [0, []])
+                previous = entry[1][-1] if entry[1] else None
+                start = offset + consumed
+                if previous is not None and previous[0] + previous[2] == start:
+                    previous[2] += fragment
+                else:
+                    entry[1].append([start, entry[0], fragment])
+                entry[0] += fragment
+                consumed += fragment
+            offset += length
+        return [(self.get_engine(instance_id), entry[0], tuple(tuple(item) for item in entry[1]))
+                for instance_id, entry in sorted(split.items())]
+
+    def _advance_clock(self, now: float) -> float:
+        """把全部实例推进到同一时刻，返回推进后的池时钟。
+
+        调用链：MemoryPool.submit / finish → 本方法 → MemoryEngine.advance_transfer_clock。
+        上一次 finish 可以把部分实例的时钟推进到介质的完成时刻，所以先取各实例时钟
+        的最大值，再把落后的实例推进到它。推进是严格的，第二遍不会产生新的转折点，
+        返回的时钟就是全部实例所在的时刻。
+
+        Args:
+            now: 调用时刻，单位秒。
+        Returns:
+            推进后的池时钟，单位秒，不早于 now。
+        """
+        clock = now
+        for engine in self._engines:
+            clock = max(clock, engine.advance_transfer_clock(now))
+        for engine in self._engines:
+            engine.advance_transfer_clock(clock)
+        return clock
+
+    def _predictions(self) -> List[TransferPrediction]:
+        """按到达顺序汇总池上全部在途传输的预测。
+
+        完成时刻取各实例上部分的较大者，剩余字节是各部分之和，
+        独占时长取各部分的最大值。
+        """
+        result = []
+        predictions = {engine.instance_id: engine.transfer_predictions()
+                       for engine in self._engines}
+        for transfer_id, registered in self._transfers.items():
+            part_predictions = tuple(
+                TransferPartPrediction(engine.instance_id,
+                                       *predictions[engine.instance_id][transfer_id])
+                for engine, _, _ in registered.parts)
+            finish_time = max(item.finish_time for item in part_predictions)
+            result.append(TransferPrediction(
+                transfer_id=transfer_id,
+                arrival_time=registered.arrival_time,
+                size_bytes=registered.size_bytes,
+                remaining_bytes=sum(item.remaining_bytes for item in part_predictions),
+                finish_time=finish_time,
+                standalone_time=registered.standalone_time,
+                contention_delay=(finish_time - registered.arrival_time
+                                  - registered.standalone_time),
+                parts=part_predictions,
+            ))
+        return result
+
+    @staticmethod
+    def _standalone_time(parts: List[Tuple["MemoryEngine", int, Optional[tuple]]]) -> float:
+        """各实例上的部分各自独占所在实例的带宽时，所需时长的最大值。"""
+        return max(part_bytes / engine.bandwidth_resource.bandwidth_bytes_per_sec
+                   for engine, part_bytes, _ in parts)

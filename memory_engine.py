@@ -2,19 +2,22 @@
 
 MemoryEngine 对一个物理介质实例建模。它负责地址分配、请求构造，
 并通过同步的 ``issue_request()`` 批量路径，把性能仿真委托给配置的
-MediaSystem 后端。
+MediaSystem 后端。事件路径（``submit_transfer``、``finish_transfer``）
+把在途传输交给后端提供的带宽资源做均分竞争。
 """
 
 import math
 import logging
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .memory_type import MemoryRequestType, MemoryType
 from .memory_request import MemoryRequest
 from .memory_metrics import MemoryMetrics, MemoryEngineMetrics
 from .media.analytic_media_system import AnalyticMediaSystem
+from .media.bandwidth import EqualShareBandwidth
 from .request_columns import compact_columns
+from .transfer_metrics import ProgressSegment
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +59,7 @@ class MemoryEngine:
 
     ``issue_request()`` 把一批请求委托给配置的 MediaSystem 后端做
     吞吐量仿真。多实例寻址和路由位于 ``memory_pool.MemoryPool``。
+    事件路径只处理落在本实例上的字节数，地址校验和跨实例拆分由池完成。
     """
 
     def __init__(self, mem_config: MemoryEngineConfig):
@@ -76,6 +80,8 @@ class MemoryEngine:
             raise ValueError("MemoryEngineConfig.media_config is required")
         from .media.media_system_factory import MediaSystemFactory
         self.media_system = MediaSystemFactory.create(mem_config.media_config)
+        # 事件路径使用的带宽资源；后端不支持时为 None，事件接口被调用时报错。
+        self.bandwidth_resource = self.media_system.create_bandwidth_resource()
 
         tx = getattr(self.media_system, '_tx_bytes', None)
         self.mem_config.granularity = tx if tx else 64
@@ -143,7 +149,14 @@ class MemoryEngine:
 
         三个列表必须等长。每个请求都以本实例为目标（无 DP 复制、
         无跨实例路由）。返回单次请求与累计指标。
+
+        Raises:
+            RuntimeError: 本实例上还有事件路径的在途传输。同步路径按独占设备
+                计时，与均分中的传输不能共用同一个实例。
         """
+        if self.has_active_transfers:
+            raise RuntimeError(
+                "issue_request cannot run while event transfers are in flight")
         if self.media_system is None:
             raise RuntimeError("No media_system configured.")
         n = len(addr)
@@ -210,3 +223,110 @@ class MemoryEngine:
     def reset_engine_metrics(self):
         """重置同步路径的累计指标。"""
         self.engine_metrics = MemoryEngineMetrics()
+
+    # ------------------------------------------------------------------
+    # 事件路径（均分带宽）
+    # ------------------------------------------------------------------
+
+    @property
+    def supports_event_transfers(self) -> bool:
+        """后端是否提供事件路径的带宽资源；只有 Analytic 后端提供。"""
+        return self.bandwidth_resource is not None
+
+    @property
+    def has_active_transfers(self) -> bool:
+        """事件路径上是否还有未交付完的传输，按本实例当前的事件时钟计。"""
+        return self.supports_event_transfers and self.bandwidth_resource.active_count > 0
+
+    def _bandwidth(self) -> EqualShareBandwidth:
+        """返回事件路径的带宽资源；后端不支持时明确报错。"""
+        if self.bandwidth_resource is None:
+            raise RuntimeError(
+                "the event interface requires the Analytic backend, got "
+                f"{self.media_system.config.media_type}")
+        return self.bandwidth_resource
+
+    def advance_transfer_clock(self, now: float) -> float:
+        """把事件时钟推进到 now，途中介质交付完的传输在这里释放份额。
+
+        调用链：MemoryPool._advance_clock → 本方法 → EqualShareBandwidth.advance。
+        Args:
+            now: 新的仿真时刻，单位秒。
+        Returns:
+            推进后的时钟，单位秒。
+        Raises:
+            ValueError: now 早于最近一次调用。
+            RuntimeError: 时钟的浮点分辨率表示不了某个转折点之前的时长。
+        """
+        if self.bandwidth_resource is None:
+            return now
+        return self.bandwidth_resource.advance(now)
+
+    def submit_transfer(self, transfer_id: str, size_bytes: int, now: float) -> None:
+        """在事件路径上登记一条传输落在本实例上的字节，立即参与均分。
+
+        调用链：MemoryPool.submit → 本方法 → EqualShareBandwidth.submit。
+        Args:
+            transfer_id: 传输的标识。
+            size_bytes: 落在本实例上的字节数。
+            now: 提交时刻，单位秒；时钟已经越过它时，到达时刻取推进后的时钟。
+        Raises:
+            RuntimeError: 后端不支持事件路径，或时钟的浮点分辨率表示不了某个转折点
+                之前的时长。
+            ValueError: 标识已登记或 now 早于最近一次调用。
+        """
+        self._bandwidth().submit(transfer_id, size_bytes, now)
+
+    def check_transfer_completion(self, transfer_id: str, now: float) -> None:
+        """把事件时钟推进到 now，检查一条传输是否已经交付完。
+
+        调用链：MemoryPool.finish → 本方法 → EqualShareBandwidth.check_completion。
+        这条传输的完成时刻与 now 相差不超过浮点舍入的余量时，时钟推进到那个完成时刻。
+        Args:
+            transfer_id: 传输的标识。
+            now: 调用时刻，单位秒。
+        Raises:
+            KeyError: 标识没有登记。
+            ValueError: 这条传输还有字节没有交付，或 now 早于最近一次调用。
+            RuntimeError: 时钟的浮点分辨率表示不了某个转折点之前的时长。
+        """
+        self._bandwidth().check_completion(transfer_id, now)
+
+    def finish_transfer(
+        self, transfer_id: str, now: float
+    ) -> Tuple[float, int, float, Tuple[ProgressSegment, ...]]:
+        """取走一条已经交付完的传输的结果。
+
+        调用链：MemoryPool.finish → 本方法 → EqualShareBandwidth.finish。
+        Args:
+            transfer_id: 传输的标识。
+            now: 调用时刻，单位秒，可以晚于介质的完成时刻；比它早时，相差不能超过
+                浮点舍入的余量。
+        Returns:
+            到达时刻、总字节数、介质的完成时刻，以及自到达以来的完整进度表。
+        Raises:
+            KeyError: 标识没有登记，或者结果已经被取走。
+            ValueError: 这条传输还有字节没有交付，或 now 早于最近一次调用。
+            RuntimeError: 时钟的浮点分辨率表示不了某个转折点之前的时长。
+        """
+        return self._bandwidth().finish(transfer_id, now)
+
+    def transfer_progress(self, transfer_id: str) -> Tuple[ProgressSegment, ...]:
+        """返回一条传输自到达以来的进度表，在途时包含到预测完成时刻的分段。
+
+        调用链：MemoryPool.progress → 本方法 → EqualShareBandwidth.progress。
+        Raises:
+            KeyError: 标识没有登记。
+        """
+        return self._bandwidth().progress(transfer_id)
+
+    def transfer_predictions(self) -> dict[str, Tuple[float, float]]:
+        """返回本实例上全部已登记传输的剩余字节和交付完的时刻（在途时为预测值）。
+
+        调用链：MemoryPool._predictions → 本方法 → EqualShareBandwidth.predictions。
+        Returns:
+            传输标识到 (剩余字节数, 交付完的时刻) 的映射，单位 byte 和秒。
+        Raises:
+            RuntimeError: 后端不支持事件路径。
+        """
+        return self._bandwidth().predictions()
