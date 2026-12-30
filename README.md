@@ -91,3 +91,20 @@ print(result.finish_time, result.standalone_time, result.contention_delay)    # 
 - 一条传输在介质上交付完，它的份额立即释放，与何时调用 `finish` 无关。
 - `progress(transfer_id)` 返回各实例部分的进度表：已经过去的分段取实际记录，之后的分段预测到完成。
 - 有未交付完的事件传输时调用 `issue_request` 抛 `RuntimeError`；事件路径不修改同步路径的累计指标。
+
+请求很多时用紧凑请求列提交：`RequestRun` 描述一组等步长的请求，`RequestColumns` 把若干 `RequestRun` 组成一次搬运，内存池和单个引擎的 `issue_request`、`submit` 按窗口汇总字节和请求数，不逐个请求展开。`MergedRequestColumns` 把多条请求列各带一个地址偏移首尾相接成一条传输，汇总取各段汇总之和。
+
+```python
+from storage_mem_sim.request_columns import MergedRequestColumns, RequestColumns, RequestRun
+
+# 16 个 4 KiB 的读取：首地址 4096，步长 64 KiB
+columns = RequestColumns((RequestRun((4096,), 64 * 1024, 16, 4096),))
+pool.submit(columns.addr, columns.size, columns.req_type, now=0.02, transfer_id="c")
+
+# 同一条请求列平移 1 GiB 后与原来首尾相接；列视图按请求顺序给出各段的请求，地址已加上偏移
+merged = MergedRequestColumns(((columns, 0), (columns, 1024 ** 3)))
+pool.submit(merged.addr, merged.size, merged.req_type, now=0.02, transfer_id="d")
+print(merged.length, merged.total_bytes, list(merged.addr)[:2], list(merged.addr)[16:18])    # 32 131072 [4096, 69632] [1073745920, 1073811456]
+```
+
+`columns.summarize(windows, capacity, offset=...)` 返回各窗口上的 (字节数, 读请求数, 写请求数, 请求数)，`windows` 是各实例的全局半开地址窗口，`offset` 是在本请求列偏移之上再平移的地址，单位字节。

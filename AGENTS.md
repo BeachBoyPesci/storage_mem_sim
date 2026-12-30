@@ -88,6 +88,8 @@ MediaSystemFactory -> BaseMediaSystem
 4. 返回池上全部在途传输的 `TransferPrediction`，按到达顺序排列。预测完成时刻按“这些传输完成之前没有新提交”计算，包含同一实例上其他在途传输的完成顺序；一条传输在各实例上的部分按实例序号排列，与请求在列表里的先后无关，每个部分带有预测完成时刻。
 5. 调用方按预测完成时刻安排事件，在事件时刻调用 `finish(transfer_id, now=...)`：把时钟推进到 `now`，取走 `TransferResult` 并删除记录。还有字节没有交付时抛 `ValueError`；`now` 晚于介质完成时刻是正常的调用，比它早、相差不超过 `now` 的 1e-12 时按浮点舍入处理，时钟推进到完成时刻。`progress(transfer_id)` 在传输在途或已交付完尚未取走时返回各实例部分的进度表：已经过去的分段取实际记录，之后的分段预测到完成。
 
+`issue_request` 和 `submit` 的三个参数可以是列表，也可以是同一个请求列的三个列视图（`RequestColumns` 或 `MergedRequestColumns` 的 `addr`、`size`、`req_type`）。请求列只经 `summarize` 按窗口汇总字节和请求数，引擎不展开逐个请求。池只有一个实例、用地址列表提交且全部请求合法时，`MemoryPool._transfer_parts` 直接由聚合值（非空、最小地址、最小大小、最大结束地址）给出唯一的一个部分；空列表和没有通过校验的输入仍逐个请求拆分，由它报错。
+
 ## 模块职责
 
 | 模块 | 责任与关键约束 |
@@ -95,6 +97,7 @@ MediaSystemFactory -> BaseMediaSystem
 | `memory_engine.py` | `MemoryEngineConfig`（容量派生：单实例口径，`capacity` 单位为字节，`media_config` 应在构造时提供）与 `MemoryEngine`（单一物理介质实例：local 地址分配、参数校验、backend 调用、同步累计指标）。不要在此解析 YAML/XML 或实现多实例路由。事件路径按落在本实例上的字节数工作，委托给 backend 提供的带宽资源；backend 没有提供时报 `RuntimeError`。 |
 | `transfer_metrics.py` | 事件路径的数据类：`TransferPrediction`、`TransferPartPrediction`、`ProgressSegment`、`TransferPart`、`TransferResult`，在 `memory_pool/__init__.py` 导出。文件放在仓库根目录：`media/bandwidth.py` 和 `memory_engine.py` 都要构造这些类，而它们位于 `memory_pool` 的导入链上。 |
 | `memory_type.py` | `MemoryType` 和 `MemoryRequestType`；介质读写编码固定为 read=0、write=1。注意 MQSim trace 自身使用 read=1、write=0，由 trace 层转换。 |
+| `request_columns.py` | 紧凑请求列，只保存区间元数据、不持有数据：`RequestRun` 描述一组等步长请求及交错组件；`RequestColumns` 是一次搬运独占的只读请求区间，三个列视图沿用 `issue_request` 的参数，`shifted(offset)` 生成平移后的视图，`summarize(windows, capacity, offset=...)` 按窗口汇总 (bytes, reads, writes, requests)，`offset` 是在本请求列偏移之上再平移的地址；`MergedRequestColumns(segments)` 把多条请求列各带一个偏移首尾相接，`summarize` 取各段汇总之和，列视图按请求顺序展开各段并给地址加上偏移。合并请求列不保存列视图：视图在访问时创建、只引用合并请求列，两者没有互相的强引用，由引用计数回收。合并请求列的 `offset` 固定为 0，`runs` 在访问时按请求顺序给出平移后的区间（`bases` 加上所在请求列的 `offset` 和这一段的偏移，其余字段不变），供单个 `MemoryEngine` 的 Analytic 同步分支计算地址上界。`compact_columns` 识别属于同一搬运的三个列视图。 |
 | `memory_request.py` | 一个逻辑访问的轻量容器：记录 addr/size/type，并按 engine granularity 估算 `media_req_num`（实际介质请求数以 backend 返回值为准）；可保存拆分后的 `MediaRequest`。 |
 | `memory_metrics.py` | Engine 单次/累计指标。同步累计带宽为”模拟实例传输字节数 / 累计时间”；IOPS 只透传并按时间聚合 MQSim 的端到端 device IOPS。 |
 | `memory_pool/` | 多实例管理系统：`MemoryPoolConfig` 为统一配置入口（instance_count、memory_type；media_config 的 capacity 按总容量由 pool 整 GiB 整除、余数归最后实例，bandwidth 按总量在初始化时均分），pool 内部派生各 engine 配置；global 地址窗口、顺序全局打包分配（allocation 可跨界延伸）、global↔local 地址转换、池级同步 `issue_request`（跨界请求按窗口边界切分后路由，各实例并行取 max 时间，`bandwidth = Σbytes / max_time` 精确重算）；事件路径 `submit`、`finish`、`progress`（按窗口把一条传输分给各实例并保存归属，完成时刻取各实例部分的较大者）。 |
@@ -289,7 +292,9 @@ python -m pytest tests/workload/kv_cache_load -m mqsim_native
 - 一条传输的介质时长是 `standalone_time` 与 `contention_delay` 之和。`contention_delay` 按分段累加（每段交付的字节数乘以这一段速率的倒数与独占带宽倒数的差），与完成时刻的浮点舍入无关：没有与其他传输重叠的传输精确为 0，介质时长与同步路径 `issue_request` 的 `total_time` 逐位相同。不要用 `finish_time - arrival_time` 当介质时长，它带时钟的浮点舍入。
 - 实例上还有未交付完的事件传输时调用 `issue_request` 抛 `RuntimeError`：同步路径按独占设备计时，不能与均分中的传输共用同一个实例。已经交付完、尚未结清的传输不占份额，不影响同步路径。
 - 事件路径没有取消接口。调用方不再结清的传输在交付完之后释放份额，它的结果记录留在池里直到进程结束；出错收尾和重置时怎样清掉在途传输另行设计。
-- 用紧凑请求列（`RequestColumns`）提交的传输只按窗口汇总字节，没有逐片段的字节映射，调用 `progress` 抛 `ValueError`；需要进度表时把地址和大小展开成列表。
+- 用紧凑请求列（`RequestColumns`、`MergedRequestColumns`）提交的传输只按窗口汇总字节，没有逐片段的字节映射，调用 `progress` 抛 `ValueError`；需要进度表时把地址和大小展开成列表。
+- `RequestColumns.summarize` 的 `offset` 按“本请求列的偏移加 `offset`”平移后的地址校验和汇总，与 `shifted(offset)` 的汇总相同；单窗口内各处复用汇总的调用方靠它避免原地修改 `offset`。合并请求列里任一段的请求地址为负或超出容量时整条提交被拒绝，报这一段的 `ValueError`。合并请求列每层新建，不要让它保存列视图或与视图互相强引用：关闭自动 GC 的调用方里，循环引用的对象会随层数积累。
+- 单个 `MemoryEngine.issue_request` 的 Analytic 紧凑分支按请求列的 `offset` 和 `runs` 取地址上界，再调用 `summarize`；提交给它的请求列类型都要提供这两个属性。合并请求列的 `runs` 每次访问都重新构造区间，只在这条同步分支上使用，内存池的提交只经 `summarize`，不要在逐层提交的路径上读取。
 - 事件路径的预测完成时刻只包含调用时刻之前的提交，新提交只会让它变晚。调用方每次 `submit` 之后要用返回的快照重新安排完成事件。
 - 一个实例上的部分交付完就释放份额，只影响同一实例上的其他传输；跨实例的传输在其他实例上的部分不受影响。
 - 浮点舍入的余量只在结清时使用：`finish` 的调用时刻比这条传输的完成时刻早、相差不超过调用时刻的 1e-12 时，时钟推进到完成时刻再取走结果；相差更多时抛 `ValueError`。时钟推进和 `submit` 不使用余量，不会提前完成任何传输，同一时刻陆续提交的小传输同样平分带宽。
