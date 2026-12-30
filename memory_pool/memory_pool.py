@@ -4,6 +4,7 @@ import bisect
 import dataclasses
 import logging
 from dataclasses import dataclass
+from operator import add
 from typing import Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING
 
 from ..memory_engine import MemoryEngineConfig
@@ -523,6 +524,8 @@ class MemoryPool:
             各实例上的 (engine, 字节数, 片段)，按实例序号排列，与请求在列表里的先后
             无关。片段每项是（提交列表里的起点字节数，本部分里的起点字节数，字节数），
             连续落在同一实例上的请求合并成一项；紧凑请求列只汇总字节，片段为 None。
+        Raises:
+            ValueError: 地址为负、大小不是正数，或范围超出池容量。
         """
         columns = compact_columns(addr, size, req_type)
         if columns is not None:
@@ -531,6 +534,13 @@ class MemoryPool:
             summaries = columns.summarize(windows, self._total_capacity)
             return [(engine, summary[0], None)
                     for engine, summary in zip(self._engines, summaries) if summary[0]]
+        if (len(self._engines) == 1 and len(addr) and min(addr) >= 0 and min(size) > 0
+                and max(map(add, addr, size)) <= self._total_capacity):
+            # 单实例的池里每个请求只落在一个窗口里，逐个请求得到的片段在提交列表里
+            # 首尾相接，合并成一项。这里只算聚合值，不逐个请求进入 Python 层的循环；
+            # 空列表和没有通过校验的输入走下面的循环，由它报错。
+            total = sum(size)
+            return [(self._engines[0], total, ((0, 0, total),))]
         # 实例序号 → [字节数, 片段列表]；片段用可变列表，便于把连续的请求合并进上一项。
         split: Dict[int, list] = {}
         offset = 0

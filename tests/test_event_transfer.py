@@ -569,3 +569,63 @@ class TestInvariants:
         for tick in range(36):
             moment = (tick + 0.5) * 0.25 * step
             assert sum(_rate_at(results[name], moment) for name in sizes) == pytest.approx(100 * _GIB)
+
+
+class TestSingleInstanceAddresses:
+    """单实例的池用地址列表提交：结果与逐请求拆分相同，非法输入的报错也相同。"""
+
+    @pytest.mark.parametrize('ranges', [
+        [(0, 100)],
+        [(0, 100), (512, 300), (4096, 7)],
+        # 提交列表里乱序，第一个请求的结束地址恰好是两个实例的池的窗口边界
+        [(_WINDOW - 100, 100), (0, 300), (1024, 7)],
+    ])
+    def test_parts_equal_those_of_the_general_split(self, ranges):
+        # 两个实例的池走逐请求拆分。请求全部落在第一个窗口里时，各请求的片段在
+        # 提交列表里首尾相接，合并成一项；单实例的池给出的是同一个结果
+        total = sum(size for _, size in ranges)
+        expected = [(0, total, ((0, 0, total),))]
+        general = _pool(100 * _GIB, capacity_gib=2.0, instances=2)
+        _submit(general, 'X', 0, *ranges)
+        assert [(part.instance_index, part.size_bytes, part.fragments)
+                for part in general.progress('X')] == expected
+        pool = _pool(100 * _GIB)
+        _submit(pool, 'X', 0, *ranges)
+        assert [(part.instance_index, part.size_bytes, part.fragments)
+                for part in pool.progress('X')] == expected
+        result = pool.finish('X', now=total / (100 * _GIB))
+        assert (result.size_bytes, result.standalone_time, result.contention_delay) == pytest.approx(
+            (total, total / (100 * _GIB), 0))
+        assert [(part.instance_index, part.size_bytes, part.fragments)
+                for part in result.parts] == expected
+
+    @pytest.mark.parametrize('addr, size', [
+        # 第二个请求地址为负，第三个请求超出容量：报的是提交顺序里第一个非法的请求
+        ([0, -1, 2 * _GIB], [100, 100, 100]),
+        # 第二个请求超出容量，第三个请求地址为负
+        ([0, 2 * _GIB, -1], [100, 100, 100]),
+        ([0, 100, 200], [100, 0, -1]),
+        # 只有地址为负的请求
+        ([0, -1], [100, 100]),
+        # 只有超出容量的请求：第二个请求的结束地址比容量多一个字节
+        ([0, 2 * _GIB - 100], [100, 101]),
+        ([], []),
+    ])
+    def test_invalid_lists_report_the_same_error_as_the_general_split(self, addr, size):
+        general = _pool(100 * _GIB, capacity_gib=2.0, instances=2)
+        with pytest.raises(ValueError) as expected:
+            general.submit(addr, size, [_READ] * len(size), now=0, transfer_id='bad')
+        pool = _pool(100 * _GIB, capacity_gib=2.0)
+        with pytest.raises(ValueError) as actual:
+            pool.submit(addr, size, [_READ] * len(size), now=0, transfer_id='bad')
+        assert str(actual.value) == str(expected.value)
+        # 被拒绝的提交没有登记传输
+        assert pool.submit([0], [100], [_READ], now=0, transfer_id='ok')[0].transfer_id == 'ok'
+
+    def test_range_ending_at_capacity_is_accepted(self):
+        # 最后一个请求的结束地址等于容量时合法
+        pool = _pool(100 * _GIB, capacity_gib=2.0)
+        _submit(pool, 'edge', 0, (0, 100), (2 * _GIB - 100, 100))
+        assert [(part.instance_index, part.size_bytes, part.fragments)
+                for part in pool.progress('edge')] == [(0, 200, ((0, 0, 200),))]
+        assert pool.finish('edge', now=200 / (100 * _GIB)).parts[0].fragments == ((0, 0, 200),)
