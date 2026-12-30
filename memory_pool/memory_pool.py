@@ -465,22 +465,21 @@ class MemoryPool:
         self._advance_clock(now)
         for engine, _, _ in registered.parts:
             engine.check_transfer_completion(transfer_id, now)
-        transfer_parts = []
+        transfer_parts, delays = [], []
         for engine, part_bytes, fragments in registered.parts:
-            _, _, _, segments = engine.finish_transfer(transfer_id, now)
+            _, _, _, segments, delay = engine.finish_transfer(transfer_id, now)
             transfer_parts.append(TransferPart(
                 engine.instance_id, part_bytes, fragments or (), segments))
+            delays.append(delay)
         del self._transfers[transfer_id]
         finish_time = max(part.segments[-1].end_time for part in transfer_parts)
-        arrival_time = registered.arrival_time
-        standalone_time = registered.standalone_time
         return TransferResult(
             transfer_id=transfer_id,
-            arrival_time=arrival_time,
+            arrival_time=registered.arrival_time,
             finish_time=finish_time,
             size_bytes=registered.size_bytes,
-            standalone_time=standalone_time,
-            contention_delay=finish_time - arrival_time - standalone_time,
+            standalone_time=registered.standalone_time,
+            contention_delay=self._contention_delay(registered.parts, delays),
             parts=tuple(transfer_parts),
         )
 
@@ -577,26 +576,27 @@ class MemoryPool:
         """按到达顺序汇总池上全部在途传输的预测。
 
         完成时刻取各实例上部分的较大者，剩余字节是各部分之和，
-        独占时长取各部分的最大值。
+        独占时长取各部分的最大值，因共享多出的时长见 _contention_delay。
         """
         result = []
         predictions = {engine.instance_id: engine.transfer_predictions()
                        for engine in self._engines}
         for transfer_id, registered in self._transfers.items():
-            part_predictions = tuple(
-                TransferPartPrediction(engine.instance_id,
-                                       *predictions[engine.instance_id][transfer_id])
-                for engine, _, _ in registered.parts)
-            finish_time = max(item.finish_time for item in part_predictions)
+            part_predictions, delays = [], []
+            for engine, _, _ in registered.parts:
+                remaining_bytes, finish_time, delay = predictions[engine.instance_id][transfer_id]
+                part_predictions.append(TransferPartPrediction(
+                    engine.instance_id, remaining_bytes, finish_time))
+                delays.append(delay)
+            part_predictions = tuple(part_predictions)
             result.append(TransferPrediction(
                 transfer_id=transfer_id,
                 arrival_time=registered.arrival_time,
                 size_bytes=registered.size_bytes,
                 remaining_bytes=sum(item.remaining_bytes for item in part_predictions),
-                finish_time=finish_time,
+                finish_time=max(item.finish_time for item in part_predictions),
                 standalone_time=registered.standalone_time,
-                contention_delay=(finish_time - registered.arrival_time
-                                  - registered.standalone_time),
+                contention_delay=self._contention_delay(registered.parts, delays),
                 parts=part_predictions,
             ))
         return result
@@ -606,3 +606,24 @@ class MemoryPool:
         """各实例上的部分各自独占所在实例的带宽时，所需时长的最大值。"""
         return max(part_bytes / engine.bandwidth_resource.bandwidth_bytes_per_sec
                    for engine, part_bytes, _ in parts)
+
+    @staticmethod
+    def _contention_delay(
+        parts: List[Tuple["MemoryEngine", int, Optional[tuple]]],
+        delays: List[float],
+    ) -> float:
+        """一条传输因与其他在途传输平分带宽多出的时长，单位秒。
+
+        每个实例上的部分的时长是它独占这个实例带宽时的时长加上它在这个实例上
+        因共享多出的时长；整条传输的时长取各部分的较大者，再减去整条传输的
+        独占时长。按分段累加，与完成时刻的浮点舍入无关：各部分都没有与其他传输
+        重叠时，结果精确为 0。
+
+        Args:
+            parts: 各实例上的 (engine, 字节数, 片段)。
+            delays: 与 parts 顺序对应的各部分因共享多出的时长，已经过去的分段取
+                实际值，之后的分段按没有新提交预测。
+        """
+        served = max(part_bytes / engine.bandwidth_resource.bandwidth_bytes_per_sec + delay
+                     for (engine, part_bytes, _), delay in zip(parts, delays))
+        return served - MemoryPool._standalone_time(parts)

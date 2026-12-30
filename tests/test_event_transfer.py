@@ -114,8 +114,9 @@ class TestEqualShare:
         resource = EqualShareBandwidth(100.0)
         resource.submit('a', 100, 0.0)
         early = math.nextafter(1.0, 0.0)
-        _, _, finish_time, segments = resource.finish('a', early)
+        _, _, finish_time, segments, contention_delay = resource.finish('a', early)
         assert finish_time == pytest.approx(1.0, abs=1e-15)
+        assert contention_delay == 0
         _assert_segments(segments, [(0, 1.0, 100, 0, 100)])
         # 再以较早的时刻调用，时钟不倒退
         assert resource.advance(early) >= finish_time
@@ -135,16 +136,20 @@ class TestEqualShare:
         # b 还剩 50 B，与新到达的 c 均分：b 在 3 秒完成；c 那时交付了 50 B，
         # 再以 100 B/s 交付剩下的 50 B，在 3.5 秒完成
         predictions = resource.predictions()
-        assert _flat(predictions[name] for name in ('b', 'c')) == pytest.approx([50, 3.0, 100, 3.5])
+        # b 以 50 B/s 交付了 150 B，多出 1.5 秒；c 以 50 B/s 交付了 50 B，多出 0.5 秒
+        assert _flat(predictions[name] for name in ('b', 'c')) == pytest.approx(
+            [50, 3.0, 1.5, 100, 3.5, 0.5])
         assert resource.advance(early) >= a_finish
-        arrival, _, finish_time, segments = resource.finish('c', 3.5)
+        arrival, _, finish_time, segments, c_delay = resource.finish('c', 3.5)
         # c 的到达时刻不早于 a 的完成时刻
         assert arrival >= a_finish
         assert finish_time == pytest.approx(3.5)
+        assert c_delay == pytest.approx(0.5)
         _assert_segments(segments, [(2.0, 3.0, 50, 0, 50), (3.0, 3.5, 100, 50, 100)])
         # b 在 a 完成前后都是 50 B/s，两段速率相同，合并成一段
-        arrival, _, finish_time, segments = resource.finish('b', 3.5)
+        arrival, _, finish_time, segments, b_delay = resource.finish('b', 3.5)
         assert (arrival, finish_time) == pytest.approx((0, 3.0))
+        assert b_delay == pytest.approx(1.5)
         _assert_segments(segments, [(0, 3.0, 50, 0, 150)])
 
     def test_small_transfers_submitted_together_share_the_bandwidth(self):
@@ -155,11 +160,12 @@ class TestEqualShare:
             resource.submit(name, 100, 0.0)
         alone = 100 / (100 * _GIB)
         assert _flat(resource.predictions()[name] for name in ('a', 'b', 'c', 'd')) == \
-            pytest.approx([100, 4 * alone] * 4)
+            pytest.approx([100, 4 * alone, 3 * alone] * 4)
         for name in ('a', 'b', 'c', 'd'):
-            arrival, size, finish_time, segments = resource.finish(name, 4 * alone)
+            arrival, size, finish_time, segments, contention_delay = resource.finish(name, 4 * alone)
             assert (arrival, size) == (0.0, 100)
             assert finish_time == pytest.approx(4 * alone)
+            assert contention_delay == pytest.approx(3 * alone)
             _assert_segments(segments, [(0, 4 * alone, 25 * _GIB, 0, 100)])
 
     def test_clock_cannot_order_a_completion_shorter_than_its_resolution(self):
@@ -215,7 +221,7 @@ class TestEqualShare:
         stepped.submit('large', 3 * _GIB, 0)
         for step in range(1, 9):
             stepped.advance(step * 0.005)
-        finish_time, segments = stepped.finish('large', 0.04)[2:]
+        finish_time, segments = stepped.finish('large', 0.04)[2:4]
         assert finish_time == pytest.approx(0.04)
         _assert_segments(segments, _TWO_ROWS)
         pool.finish('small', now=0.02)
@@ -241,6 +247,54 @@ class TestEqualShare:
         assert (late.arrival_time, late.finish_time, early.finish_time) == pytest.approx(
             (0.01, 0.03, 0.04))
         _assert_segments(late.parts[0].segments, [(0.01, 0.03, 50 * _GIB, 0, _GIB)])
+        # 没有新提交时，提交时预测的多出时长就是最终的值
+        assert [predictions[name].contention_delay for name in ('early', 'late')] == [
+            early.contention_delay, late.contention_delay]
+
+
+class TestMediaDuration:
+    """介质时长是独占时长与因共享多出的时长之和，不随完成时刻的浮点舍入变化。"""
+
+    def test_unshared_transfer_matches_sync_duration_bit_for_bit(self):
+        # 到达时刻和字节数取自一次实际的 L3 读取，带宽是配置的 20 GB/s。完成时刻由
+        # 时钟相加得到，它与到达时刻相减会带出 1e-17 秒量级的舍入误差，介质时长
+        # 不这样计算。
+        pool = _pool(20e9)
+        bandwidth = pool.get_engine(0).bandwidth_resource.bandwidth_bytes_per_sec
+        size, arrival = 35_503_680, 70.123456789
+        assert (arrival + size / bandwidth) - arrival != size / bandwidth
+        prediction, = _submit(pool, 'a', arrival, (0, size)).values()
+        assert prediction.contention_delay == 0
+        assert prediction.standalone_time + prediction.contention_delay == size / bandwidth
+        result = pool.finish('a', now=prediction.finish_time)
+        assert result.contention_delay == 0
+        assert result.standalone_time + result.contention_delay == size / bandwidth
+        # 同样的字节走同步路径，时长逐位相同
+        assert pool.issue_request([size], [size], [_READ]).total_time == result.standalone_time
+
+    def test_unshared_transfer_across_instances_matches_sync_duration(self):
+        # 跨过窗口边界的传输在每个实例上各有一个部分，各部分都没有与其他传输重叠
+        pool = _two_instances()
+        prediction, = _submit(pool, 'a', 1e6 + 0.5, (_WINDOW - 100, 300)).values()
+        assert prediction.contention_delay == 0
+        result = pool.finish('a', now=prediction.finish_time)
+        assert [(part.size_bytes, part.segments[-1].end_time - part.segments[0].start_time)
+                for part in result.parts] == pytest.approx([(100, 1.0), (200, 2.0)])
+        assert result.contention_delay == 0
+        assert result.standalone_time + result.contention_delay == 2.0
+        assert pool.issue_request([_WINDOW - 100], [300], [_READ]).total_time == result.standalone_time
+
+    def test_shared_transfer_duration_counts_only_the_shared_segments(self):
+        # 先到的 150 B 在 0～1 秒独占带宽，交付了 100 B；后到的 100 B 在 1 秒到达，
+        # 两者平分：先到的剩下的 50 B 用了 1 秒，独占时只要 0.5 秒，多出 0.5 秒
+        resource = EqualShareBandwidth(100.0)
+        resource.submit('a', 150, 0.0)
+        resource.submit('b', 100, 1.0)
+        prediction = resource.predictions()['a']
+        assert (prediction[1], prediction[2]) == pytest.approx((2.0, 0.5))
+        _, size, finish_time, _, contention_delay = resource.finish('a', 2.0)
+        assert (size, finish_time) == (150, pytest.approx(2.0))
+        assert size / resource.bandwidth_bytes_per_sec + contention_delay == pytest.approx(2.0)
 
 
 class TestShareReleasedAtMediaCompletion:

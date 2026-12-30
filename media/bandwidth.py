@@ -26,7 +26,7 @@ class _Transfer:
     """一条传输在本实例上的交付状态。"""
 
     __slots__ = ('size_bytes', 'arrival_time', 'remaining_bytes', 'delivered_bytes',
-                 'finish_time', 'segments')
+                 'finish_time', 'segments', 'contention_delay')
 
     def __init__(self, size_bytes: int, arrival_time: float):
         self.size_bytes = size_bytes
@@ -36,6 +36,8 @@ class _Transfer:
         self.finish_time: float | None = None
         # 已经过去的分段，每项是 (起点时刻, 终点时刻, 速率)。
         self.segments: list[tuple[float, float, float]] = []
+        # 各分段里按份额计的时长减去独占带宽时的时长，自到达以来累加。
+        self.contention_delay = 0.0
 
 
 def _slack(moment: float) -> float:
@@ -54,6 +56,8 @@ class EqualShareBandwidth:
         if bandwidth_bytes_per_sec <= 0:
             raise ValueError(f"bandwidth must be > 0, got {bandwidth_bytes_per_sec}")
         self.bandwidth_bytes_per_sec = float(bandwidth_bytes_per_sec)
+        # 独占带宽时每个字节用的秒数。
+        self._solo_seconds_per_byte = 1.0 / self.bandwidth_bytes_per_sec
         self._now = 0.0
         self._active: dict[str, _Transfer] = {}
         self._done: dict[str, _Transfer] = {}
@@ -122,25 +126,32 @@ class EqualShareBandwidth:
         logger.debug("EqualShare submit %s: %d bytes at %.9f s, %d in flight",
                      transfer_id, size_bytes, self._now, len(self._active))
 
-    def predictions(self) -> dict[str, tuple[float, float]]:
-        """返回全部已登记传输的剩余字节和交付完的时刻。
+    def predictions(self) -> dict[str, tuple[float, float, float]]:
+        """返回全部已登记传输的剩余字节、交付完的时刻和因共享多出的时长。
 
         已交付完尚未取走的传输取实际值；在途传输的完成时刻是预测值，按
         “它们完成之前本实例上没有新提交”计算：剩余字节升序逐条完成，每完成一条，
         其余传输的份额增加。预测与 advance 推进使用同一个算式，没有新提交时，
-        实际的转折点与预测完成时刻只差浮点舍入。
+        实际的转折点与预测完成时刻只差浮点舍入。因共享多出的时长按分段累加，
+        与完成时刻的浮点舍入无关，从未与其他传输重叠的传输精确为 0。
 
         Returns:
-            传输标识到 (剩余字节数, 交付完的时刻) 的映射，单位 byte 和秒。
+            传输标识到 (剩余字节数, 交付完的时刻, 因共享多出的时长) 的映射，
+            单位 byte 和秒。
         """
-        result = {transfer_id: (0.0, transfer.finish_time)
+        result = {transfer_id: (0.0, transfer.finish_time, transfer.contention_delay)
                   for transfer_id, transfer in self._done.items()}
-        cursor, served = self._now, 0.0
+        cursor, served, excess = self._now, 0.0, 0.0
         count = len(self._active)
         for index, (transfer_id, transfer) in enumerate(self._by_remaining()):
-            cursor += (transfer.remaining_bytes - served) * (count - index) / self.bandwidth_bytes_per_sec
+            step = transfer.remaining_bytes - served
+            cursor += step * (count - index) / self.bandwidth_bytes_per_sec
+            # 这一段里多出的时长计入其后完成的每一条传输。
+            excess += step * (1.0 / (self.bandwidth_bytes_per_sec / (count - index))
+                              - self._solo_seconds_per_byte)
             served = transfer.remaining_bytes
-            result[transfer_id] = (transfer.remaining_bytes, cursor)
+            result[transfer_id] = (transfer.remaining_bytes, cursor,
+                                   transfer.contention_delay + excess)
         return result
 
     def check_completion(self, transfer_id: str, now: float) -> None:
@@ -158,7 +169,7 @@ class EqualShareBandwidth:
 
     def finish(
         self, transfer_id: str, now: float
-    ) -> tuple[float, int, float, tuple[ProgressSegment, ...]]:
+    ) -> tuple[float, int, float, tuple[ProgressSegment, ...], float]:
         """把时钟推进到 now，取走一条已经交付完的传输的结果。
 
         now 晚于交付完的时刻是正常的调用：请求的就绪时刻可以晚于介质完成时刻。
@@ -168,7 +179,8 @@ class EqualShareBandwidth:
             transfer_id: 传输的标识。
             now: 调用时刻，单位秒。
         Returns:
-            到达时刻、总字节数、交付完的时刻，以及自到达以来的完整进度表。
+            到达时刻、总字节数、交付完的时刻、自到达以来的完整进度表，以及因共享
+            多出的时长（单位秒，从未与其他传输重叠时为 0）。
         Raises:
             KeyError: 标识没有登记，或者它的结果已经被取走。
             ValueError: 这条传输还有字节没有交付，或 now 早于最近一次调用。
@@ -179,7 +191,8 @@ class EqualShareBandwidth:
         logger.debug("EqualShare finish %s at %.9f s, %d in flight",
                      transfer_id, self._now, len(self._active))
         return (transfer.arrival_time, transfer.size_bytes, transfer.finish_time,
-                _progress_table(transfer.segments, transfer.size_bytes))
+                _progress_table(transfer.segments, transfer.size_bytes),
+                transfer.contention_delay)
 
     def progress(self, transfer_id: str) -> tuple[ProgressSegment, ...]:
         """返回一条传输自到达以来的进度表。
@@ -240,11 +253,16 @@ class EqualShareBandwidth:
             raise KeyError(f"transfer_id {transfer_id!r} is not registered")
 
     def _deliver(self, rate: float, until: float, amount: float) -> None:
-        """全部在途传输以 rate 交付到时刻 until，每条交付 amount 字节。"""
+        """全部在途传输以 rate 交付到时刻 until，每条交付 amount 字节。
+
+        每条传输在这段里多出的时长是 amount 除以这段的速率、再减去它独占带宽时
+        传送这些字节用的时长；没有与其他传输重叠时分段速率等于带宽，多出的时长为 0。
+        """
         for transfer in self._active.values():
             transfer.remaining_bytes -= amount
             transfer.delivered_bytes += amount
             transfer.segments.append((self._now, until, rate))
+            transfer.contention_delay += amount * (1.0 / rate - self._solo_seconds_per_byte)
         self._now = until
 
     def _complete(self) -> None:

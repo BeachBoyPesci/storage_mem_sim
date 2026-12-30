@@ -286,6 +286,7 @@ python -m pytest tests/workload/kv_cache_load -m mqsim_native
 - 池成员 engine 不得单独调用 `reset_addr()` 或 `get_tensor_addr()`：池的全局水位是各 engine 水位之和，绕开 pool 会破坏打包不变量（静默地址复用或 invariant 报错）。池级重置统一用 `MemoryPool.reset_addr()`。
 - 事件接口只支持 Analytic 后端：Ramulator、MQSim 后端的池调用 `submit` 抛 `RuntimeError`。
 - 事件路径（`MemoryPool.submit`、`finish`、`progress`）不修改同步路径的累计指标（`engine_metrics`、`system_metrics`），两条路径分开记账；事件传输的时长取自 `TransferResult`。
+- 一条传输的介质时长是 `standalone_time` 与 `contention_delay` 之和。`contention_delay` 按分段累加（每段交付的字节数乘以这一段速率的倒数与独占带宽倒数的差），与完成时刻的浮点舍入无关：没有与其他传输重叠的传输精确为 0，介质时长与同步路径 `issue_request` 的 `total_time` 逐位相同。不要用 `finish_time - arrival_time` 当介质时长，它带时钟的浮点舍入。
 - 实例上还有未交付完的事件传输时调用 `issue_request` 抛 `RuntimeError`：同步路径按独占设备计时，不能与均分中的传输共用同一个实例。已经交付完、尚未结清的传输不占份额，不影响同步路径。
 - 事件路径没有取消接口。调用方不再结清的传输在交付完之后释放份额，它的结果记录留在池里直到进程结束；出错收尾和重置时怎样清掉在途传输另行设计。
 - 用紧凑请求列（`RequestColumns`）提交的传输只按窗口汇总字节，没有逐片段的字节映射，调用 `progress` 抛 `ValueError`；需要进度表时把地址和大小展开成列表。

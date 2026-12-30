@@ -85,6 +85,8 @@ result = pool.finish("a", now=0.015)
 print(result.finish_time, result.standalone_time, result.contention_delay)    # 约 0.015 0.01 0.005
 ```
 
+`standalone_time` 与 `contention_delay` 之和是这条传输的介质时长。没有与其他传输重叠的传输，`contention_delay` 精确为 0，介质时长与同步接口 `issue_request` 给出的 `total_time` 相同。
+
 - `submit` 返回池上全部在途传输的预测完成时刻。新提交会让同一实例上其他在途传输的预测变晚，每次提交后按新的快照安排完成事件。
 - 一条传输在介质上交付完，它的份额立即释放，与何时调用 `finish` 无关。
 - `progress(transfer_id)` 返回各实例部分的进度表：已经过去的分段取实际记录，之后的分段预测到完成。

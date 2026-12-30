@@ -36,7 +36,10 @@ class TransferPrediction:
         remaining_bytes: 各部分尚未交付的字节数之和。
         finish_time: 整条传输的预测完成时刻，取各部分的较大者。
         standalone_time: 各部分各自独占所在实例的带宽时所需时长的最大值，单位秒。
-        contention_delay: finish_time - arrival_time - standalone_time，单位秒。
+        contention_delay: 因与其他在途传输平分带宽多出的时长，单位秒。各实例上的部分
+            自到达以来按分段累加，每段是按份额计的时长减去独占带宽时的时长；已经过去
+            的分段取实际值，之后的分段按没有新提交预测。没有与其他传输重叠时精确为 0。
+            standalone_time 与它之和是这条传输的介质时长，与完成时刻的浮点舍入无关。
         parts: 各实例上部分的预测，按实例序号排列；已经交付完的部分也在其中。
     """
 
@@ -99,7 +102,10 @@ class TransferResult:
         finish_time: 介质的完成时刻，单位秒，取各部分交付完时刻的较大者。
         size_bytes: 总字节数。
         standalone_time: 各部分各自独占所在实例的带宽时所需时长的最大值，单位秒。
-        contention_delay: finish_time - arrival_time - standalone_time，单位秒。
+        contention_delay: 因与其他在途传输平分带宽多出的时长，单位秒。各实例上的部分
+            自到达以来按分段累加，每段是按份额计的时长减去独占带宽时的时长。
+            没有与其他传输重叠时精确为 0。standalone_time 与它之和是这条传输的
+            介质时长，与完成时刻的浮点舍入无关。
         parts: 各实例上的部分，按实例序号排列，带完整的进度表。
     """
 

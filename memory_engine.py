@@ -294,7 +294,7 @@ class MemoryEngine:
 
     def finish_transfer(
         self, transfer_id: str, now: float
-    ) -> Tuple[float, int, float, Tuple[ProgressSegment, ...]]:
+    ) -> Tuple[float, int, float, Tuple[ProgressSegment, ...], float]:
         """取走一条已经交付完的传输的结果。
 
         调用链：MemoryPool.finish → 本方法 → EqualShareBandwidth.finish。
@@ -303,7 +303,8 @@ class MemoryEngine:
             now: 调用时刻，单位秒，可以晚于介质的完成时刻；比它早时，相差不能超过
                 浮点舍入的余量。
         Returns:
-            到达时刻、总字节数、介质的完成时刻，以及自到达以来的完整进度表。
+            到达时刻、总字节数、介质的完成时刻、自到达以来的完整进度表，以及因与
+            其他在途传输平分带宽多出的时长（单位秒）。
         Raises:
             KeyError: 标识没有登记，或者结果已经被取走。
             ValueError: 这条传输还有字节没有交付，或 now 早于最近一次调用。
@@ -320,12 +321,14 @@ class MemoryEngine:
         """
         return self._bandwidth().progress(transfer_id)
 
-    def transfer_predictions(self) -> dict[str, Tuple[float, float]]:
-        """返回本实例上全部已登记传输的剩余字节和交付完的时刻（在途时为预测值）。
+    def transfer_predictions(self) -> dict[str, Tuple[float, float, float]]:
+        """返回本实例上全部已登记传输的剩余字节、交付完的时刻和因共享多出的时长。
 
         调用链：MemoryPool._predictions → 本方法 → EqualShareBandwidth.predictions。
+        在途传输的完成时刻和多出的时长是按“它完成之前本实例上没有新提交”算出的预测值。
         Returns:
-            传输标识到 (剩余字节数, 交付完的时刻) 的映射，单位 byte 和秒。
+            传输标识到 (剩余字节数, 交付完的时刻, 因共享多出的时长) 的映射，
+            单位 byte 和秒。
         Raises:
             RuntimeError: 后端不支持事件路径。
         """
